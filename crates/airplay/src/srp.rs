@@ -2,6 +2,7 @@ use std::sync::OnceLock;
 
 use num_bigint::BigUint;
 use sha2::{Digest, Sha512};
+use subtle::ConstantTimeEq;
 
 pub(crate) const PUBLIC_LEN: usize = 384;
 pub(crate) const PROOF_LEN: usize = 64;
@@ -141,9 +142,6 @@ fn full_width(value: &BigUint) -> Option<[u8; PUBLIC_LEN]> {
     (bytes.len() == PUBLIC_LEN).then(|| padded(&bytes))
 }
 
-/// Claude: the server side, for the fake receiver: it holds the verifier for
-/// `user` and `password` and checks a client's proof.
-#[cfg(test)]
 pub(crate) struct Server {
     user: String,
     pub(crate) salt: Vec<u8>,
@@ -152,7 +150,6 @@ pub(crate) struct Server {
     pub(crate) public: [u8; PUBLIC_LEN],
 }
 
-#[cfg(test)]
 impl Server {
     pub(crate) fn new(user: &str, password: &str, salt: &[u8], private: &[u8]) -> Server {
         let group = group();
@@ -180,22 +177,36 @@ impl Server {
         proof: &[u8],
     ) -> Option<([u8; PROOF_LEN], [u8; PROOF_LEN])> {
         let group = group();
+        if client_public.len() > PUBLIC_LEN || proof.len() != PROOF_LEN {
+            return None;
+        }
         let a = BigUint::from_bytes_be(client_public);
-        if client_public.len() > PUBLIC_LEN || a.bits() == 0 || a >= group.n {
+        if a.bits() == 0 || a >= group.n {
             return None;
         }
         let u = to_int(sha512(&[&padded(client_public), &self.public]));
-        let premaster = (a * self.verifier.modpow(&u, &group.n)).modpow(&self.private, &group.n);
-        let key = sha512(&[&padded(&premaster.to_bytes_be())]);
-        let expected = sha512(&[
-            &group.hash_n_xor_hash_g,
-            &sha512(&[self.user.as_bytes()]),
-            &self.salt,
-            client_public,
-            &self.public,
-            &key,
-        ]);
-        (expected[..] == *proof).then(|| (sha512(&[client_public, proof, &key]), key))
+        let premaster = (a * self.verifier.modpow(&u, &group.n))
+            .modpow(&self.private, &group.n)
+            .to_bytes_be();
+        let verify = |secret: &[u8]| {
+            let key = sha512(&[secret]);
+            let expected = sha512(&[
+                &group.hash_n_xor_hash_g,
+                &sha512(&[self.user.as_bytes()]),
+                &self.salt,
+                client_public,
+                &self.public,
+                &key,
+            ]);
+            bool::from(expected.ct_eq(proof)).then(|| (sha512(&[client_public, proof, &key]), key))
+        };
+        verify(&premaster).or_else(|| {
+            if premaster.len() < PUBLIC_LEN {
+                verify(&padded(&premaster))
+            } else {
+                None
+            }
+        })
     }
 }
 

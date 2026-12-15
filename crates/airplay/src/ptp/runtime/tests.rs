@@ -444,6 +444,10 @@ impl Fixture {
     }
 
     fn new_at(now: Instant) -> Self {
+        Self::with_direction(now, Direction::Sending)
+    }
+
+    fn with_direction(now: Instant, direction: Direction) -> Self {
         let sockets = Sockets::bind(&config(250)).unwrap();
         let remote = Sockets::bind(&config(100)).unwrap();
         let endpoint = Endpoint {
@@ -476,7 +480,10 @@ impl Fixture {
             local,
             Dataset::local(local.clock, 250),
             0,
-            Arc::new(Mutex::new(Timing::Acquiring)),
+            Observer {
+                timing: Arc::new(Mutex::new(Timing::Acquiring)),
+                direction,
+            },
             now,
         );
         let announce = Message::new(
@@ -532,6 +539,20 @@ impl Fixture {
             .receive(message, at, &self.sockets, self.own);
     }
 
+    fn replay(&mut self, message: &Message, at: Instant, request: Option<(u16, Instant)>) {
+        self.relationship.tick(at, &self.sockets, self.own);
+        self.receive(message, at);
+        if let Some((sequence, sent)) = request {
+            let Role::Following(follower) = &mut self.relationship.role else {
+                panic!("expected follower")
+            };
+            let exchange = follower.pending.get_mut(&message.sequence).unwrap();
+            let (actual, time) = exchange.request.as_mut().unwrap();
+            assert_eq!(*actual, sequence);
+            *time = sent;
+        }
+    }
+
     fn sync(&mut self, sequence: u16) -> Instant {
         let message = Message::new(self.remote_port, sequence, -3, Body::Sync(Timestamp::ZERO));
         let t2 = Instant::now();
@@ -572,6 +593,207 @@ impl Fixture {
             },
         )
     }
+}
+
+#[test]
+fn live_iphone_clock_keeps_the_recorded_aac_frame_within_one_millisecond() {
+    let start = Instant::now();
+    let host = |ns: u64| start + Duration::from_nanos(ns - 15_656_300_000_000);
+    let mut f = Fixture::with_direction(start, Direction::Receiving);
+    let mut settled = false;
+    let frame = PtpTime {
+        nanos: 747_275_100_786_126 + (41_348_595 - 41_083_337) * 1_000_000_000 / 48_000,
+    };
+    let recorded = host(15_662_620_152_652);
+    for row in include_str!("../testdata/iphone-live.csv").lines().skip(1) {
+        let [
+            seq,
+            sync,
+            follow,
+            request,
+            response,
+            origin,
+            forward,
+            reverse,
+        ]: [u64; 8] = row
+            .split(',')
+            .map(|s| s.parse().unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let seq = seq as u16;
+        let origin = Timestamp::from_nanos(origin);
+        let packet = |body| Message::new(f.remote_port, seq, -3, body);
+        let mut up = packet(Body::FollowUp(origin));
+        up.correction = (forward as i64) << 16;
+        let mut reply = packet(Body::DelayResp {
+            received: origin,
+            requester: f.relationship.source,
+        });
+        reply.correction = (reverse as i64) << 16;
+        let mut packets = [
+            (
+                sync,
+                packet(Body::Sync(Timestamp::ZERO)),
+                Some((seq, host(request))),
+            ),
+            (follow, up, None),
+            (response, reply, None),
+        ];
+        packets.sort_by_key(|p| p.0);
+        for (time, message, sent) in packets {
+            f.replay(&message, host(time), sent);
+            match f.relationship.timing {
+                Timing::Settled(base) => {
+                    settled = true;
+                    let error = signed_nanos(base.host(frame).unwrap(), recorded);
+                    assert!(error.abs() < 1_000_000, "{seq}: {error} ns");
+                }
+                _ => assert!(!settled && host(time) - start < Duration::from_secs(2)),
+            }
+        }
+    }
+    assert!(settled);
+}
+
+#[test]
+fn iphone_wifi_exchanges_settle_and_keep_the_audio_anchor_stable() {
+    for (csv, phase_us, anchor_ns, first_offset, count) in [
+        (
+            include_str!("../testdata/iphone1.csv"),
+            51_000,
+            744404790921751,
+            14384,
+            2661,
+        ),
+        (
+            include_str!("../testdata/iphone2.csv"),
+            47_000,
+            744497760696625,
+            14382,
+            7124,
+        ),
+    ] {
+        let start = Instant::now();
+        let mut f = Fixture::with_direction(start, Direction::Receiving);
+        let mut packets = vec![];
+        for line in csv.lines().skip(1) {
+            let [sync, request, t2, follow, t3, reply, forward, reverse]: [u64; 8] = line
+                .split(',')
+                .map(|s| s.parse().unwrap())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            // Codex: The log omits the origin fields. Model the phone's shared
+            // reference on its 125 ms grid, including coalesced Sync packets.
+            let tick = (t2 + phase_us + 62500 - forward / 1000) / 125000;
+            let reference = Timestamp::from_nanos(anchor_ns + (tick * 125000 - phase_us) * 1000);
+            let packet = |seq, body| Message::new(f.remote_port, seq as u16, -3, body);
+            let mut up = packet(sync, Body::FollowUp(reference));
+            up.correction = (forward as i64) << 16;
+            let mut resp = packet(
+                request,
+                Body::DelayResp {
+                    received: reference,
+                    requester: f.relationship.source,
+                },
+            );
+            resp.correction = (reverse as i64) << 16;
+            packets.push((
+                t2,
+                packet(sync, Body::Sync(Timestamp::ZERO)),
+                Some((request as u16, t3)),
+            ));
+            packets.push((follow, up, None));
+            packets.push((reply, resp, None));
+        }
+        packets.sort_by_key(|p| p.0);
+        let mut settled = None;
+        let mut max_error = 0;
+        let mut near_error = 0;
+        let mut max_step = 0;
+        let mut previous: Option<Timebase> = None;
+        for (elapsed, packet, request) in packets {
+            let now = start + Duration::from_micros(elapsed);
+            f.replay(
+                &packet,
+                now,
+                request.map(|(seq, sent)| (seq, start + Duration::from_micros(sent))),
+            );
+            if let Timing::Settled(base) = f.relationship.timing {
+                assert!(*settled.get_or_insert(elapsed) <= 2_000_000);
+                let current = (elapsed * 48000 / 1_000_000) / 1024;
+                for frame in [0, current, current + 94, count - 1] {
+                    let offset = (first_offset + frame * 1024) * 1_000_000_000 / 48000;
+                    let time = base
+                        .host(PtpTime {
+                            nanos: anchor_ns + offset,
+                        })
+                        .unwrap();
+                    let error = signed_nanos(time, start + Duration::from_nanos(offset)).abs();
+                    max_error = max_error.max(error);
+                    if frame == current || frame == current + 94 {
+                        near_error = near_error.max(error);
+                    }
+                }
+                let at = base.network(now).unwrap();
+                if let Some(old) = previous {
+                    max_step = max_step.max(old.network(now).unwrap().nanos.abs_diff(at.nanos));
+                }
+                previous = Some(base);
+            } else {
+                assert!(
+                    settled.is_none() && elapsed < 2_000_000,
+                    "lost at {elapsed} us"
+                );
+            }
+        }
+        assert!(settled.is_some());
+        assert!(max_error < 12_000_000, "long-range error {max_error} ns");
+        assert!(near_error < 2_000_000, "near-term error {near_error} ns");
+        assert!(max_step < 1_000_000, "clock step {max_step} ns");
+    }
+}
+
+#[test]
+fn a_receiver_reacquires_after_holdover_without_restarting_a_sender() {
+    for settled in [false, true] {
+        let start = Instant::now() - HOLDOVER;
+        let mut f = Fixture::with_direction(start, Direction::Receiving);
+        let receiver = f.relationship.observers[&0].timing.clone();
+        let sender = Arc::new(Mutex::new(Timing::Acquiring));
+        if settled {
+            f.relationship.observers.insert(
+                1,
+                Observer {
+                    timing: sender.clone(),
+                    direction: Direction::Sending,
+                },
+            );
+            f.settle_follower();
+            assert!(matches!(*sender.lock().unwrap(), Timing::Settled(_)));
+        }
+        let Role::Following(follower) = &mut f.relationship.role else {
+            unreachable!()
+        };
+        follower.has_sync_pair = true;
+        f.relationship.tick(start + HOLDOVER, &f.sockets, f.own);
+        assert_eq!(*receiver.lock().unwrap(), Timing::Acquiring);
+        assert!(f.follower().servo.timebase().is_none());
+        f.settle_follower();
+        assert!(matches!(*receiver.lock().unwrap(), Timing::Settled(_)));
+        if settled {
+            assert!(matches!(*sender.lock().unwrap(), Timing::Lost(_)));
+        }
+    }
+}
+
+#[test]
+fn incoming_event_times_add_signed_corrections_without_wrapping() {
+    assert_eq!(event_time(42, -65536), Some(41));
+    assert_eq!(event_time(42, 3 * 65536), Some(45));
+    assert_eq!(event_time(0, -65536), None);
+    assert_eq!(event_time(u64::MAX, 65536), None);
 }
 
 #[test]

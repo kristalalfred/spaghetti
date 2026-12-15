@@ -414,7 +414,7 @@ fn teardown<'a>(uri: &'a str, body: &'a [u8]) -> Request<'a> {
     }
 }
 
-fn dictionary<const N: usize>(entries: [(&str, Value); N]) -> Value {
+pub(crate) fn dictionary<const N: usize>(entries: [(&str, Value); N]) -> Value {
     Value::Dictionary(
         entries
             .into_iter()
@@ -423,7 +423,7 @@ fn dictionary<const N: usize>(entries: [(&str, Value); N]) -> Value {
     )
 }
 
-fn binary(value: Value) -> Vec<u8> {
+pub(crate) fn binary(value: Value) -> Vec<u8> {
     let mut out = Vec::new();
     value
         .to_writer_binary(&mut out)
@@ -448,7 +448,7 @@ fn random_uuid() -> Result<String, Failure> {
     Ok(uuid_v4(bytes))
 }
 
-fn uuid_v4(mut bytes: [u8; 16]) -> String {
+pub(crate) fn uuid_v4(mut bytes: [u8; 16]) -> String {
     bytes[6] = bytes[6] & 0x0F | 0x40;
     bytes[8] = bytes[8] & 0x3F | 0x80;
     let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();

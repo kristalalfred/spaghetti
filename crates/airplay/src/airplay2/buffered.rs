@@ -18,7 +18,7 @@ use crate::session::{Session, StreamRef, Transport, refusal};
 use crate::stream::pause_until;
 use crate::{FRAMES_PER_PACKET, SAMPLE_RATE};
 
-const BUFFERED: u64 = 103;
+pub(crate) const BUFFERED: u64 = 103;
 /// Claude: how soon an anchor the receiver turned away with 400, as receivers
 /// do until they have measured this host's clock, is offered again.
 const ANCHOR_RETRY: Duration = Duration::from_millis(250);

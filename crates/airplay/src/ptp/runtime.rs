@@ -21,7 +21,16 @@ const ANNOUNCE_LOG: i8 = -2;
 const SYNC_LOG: i8 = -3;
 const BIND_ATTEMPTS: usize = 16;
 
-type Observer = Arc<Mutex<Timing>>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Direction {
+    Sending,
+    Receiving,
+}
+
+pub(super) struct Observer {
+    pub timing: Arc<Mutex<Timing>>,
+    pub direction: Direction,
+}
 
 pub(super) enum Command {
     Add(u64, SocketAddr, Endpoint, Observer),
@@ -112,7 +121,7 @@ impl Sockets {
         let index = usize::from(destination.is_ipv6()) * 2 + usize::from(!event);
         let bytes = message.encode();
         let sent = super::datagram::send(&self.sockets[index], local, destination, &bytes)?;
-        debug!(%destination, kind = message.body.kind(), sequence = message.sequence, source_port = message.source.port, "PTP sent");
+        debug!(%destination, kind = message.body.kind(), sequence = message.sequence, source_port = message.source.port, ?sent, "PTP sent");
         Ok(sent)
     }
 }
@@ -167,11 +176,11 @@ pub(super) fn run(
                         if peer.address.ip() != local.ip()
                             || matches!((peer.address, local), (SocketAddr::V6(a), SocketAddr::V6(b)) if a.scope_id() != b.scope_id())
                         {
-                            *observer.lock().unwrap() =
+                            *observer.timing.lock().unwrap() =
                                 Timing::Lost("PTP peer already uses another local path".into());
                             continue;
                         }
-                        *observer.lock().unwrap() = peer.timing.clone();
+                        *observer.timing.lock().unwrap() = peer.timing.clone();
                         peer.observers.insert(id, observer);
                         continue;
                     }
@@ -203,7 +212,7 @@ pub(super) fn run(
                             );
                         }
                         Err(reason) => {
-                            *observer.lock().unwrap() = Timing::Lost(reason);
+                            *observer.timing.lock().unwrap() = Timing::Lost(reason);
                         }
                     }
                 }
@@ -283,7 +292,17 @@ pub(super) fn run(
                         p.endpoint.general == from
                     }
                 }) {
-                    debug!(%from, kind = message.body.kind(), sequence = message.sequence, correction_scaled_ns = message.correction, correction_ns = message.correction as f64 / 65536.0, "PTP received");
+                    debug!(
+                        %from,
+                        kind = message.body.kind(),
+                        sequence = message.sequence,
+                        correction_scaled_ns = message.correction,
+                        correction_ns = message.correction as f64 / 65536.0,
+                        ?received,
+                        body = ?message.body,
+                        source_port = message.source.port,
+                        "PTP received"
+                    );
                     peer.receive(&message, received, &sockets, own);
                 }
             }
@@ -378,17 +397,32 @@ impl Relationship {
         }
     }
 
+    fn receiving(&self) -> bool {
+        self.observers
+            .values()
+            .any(|o| o.direction == Direction::Receiving)
+    }
+
     fn publish(&mut self, timing: Timing) {
         if matches!(self.timing, Timing::Settled(_)) && matches!(timing, Timing::Acquiring) {
-            self.lose("PTP timeline changed after settlement".into());
-            return;
+            let reason = "PTP timeline changed after settlement";
+            if !self.receiving() {
+                self.lose(reason.into());
+                return;
+            }
+            self.observers.retain(|_, observer| {
+                if observer.direction == Direction::Sending {
+                    *observer.timing.lock().unwrap() = Timing::Lost(reason.into());
+                }
+                observer.direction == Direction::Receiving
+            });
         }
         if self.timing == timing {
             return;
         }
         self.timing = timing.clone();
         for observer in self.observers.values() {
-            *observer.lock().unwrap() = timing.clone();
+            *observer.timing.lock().unwrap() = timing.clone();
         }
     }
 
@@ -443,6 +477,7 @@ impl Relationship {
     }
 
     fn tick(&mut self, now: Instant, sockets: &Sockets, own: Timebase) {
+        let receiving = self.receiving();
         if matches!(self.role, Role::Electing) && now >= self.election_until {
             self.lead(now, own);
         }
@@ -458,7 +493,16 @@ impl Relationship {
                 return;
             }
             if now.duration_since(f.last_valid) >= HOLDOVER {
-                self.lose("followed PTP master silent or unusable for 15 seconds".into());
+                if receiving {
+                    warn!(peer = ?self.endpoint, "PTP holdover expired, reacquiring source clock");
+                    self.epoch = self.epoch.wrapping_add(1);
+                    let sequence = f.delay_sequence;
+                    **f = Follower::new(f.source, f.dataset.clone(), self.epoch, now);
+                    f.delay_sequence = sequence;
+                    self.publish(Timing::Acquiring);
+                } else {
+                    self.lose("followed PTP master silent or unusable for 15 seconds".into());
+                }
                 return;
             }
             if !f.silent && now.duration_since(f.last_valid) >= SILENCE {
@@ -561,20 +605,27 @@ impl Relationship {
         if matches!(self.role, Role::Lost) || message.source.clock == self.source.clock {
             return;
         }
+        let send_request = |request| sockets.send(self.address, self.endpoint, request);
+        // Codex: Apple sources encode event times as timestamp plus correction.
+        // The soundbar captures have complete timestamps and unrelated corrections.
+        let correction = if self
+            .observers
+            .values()
+            .all(|o| o.direction == Direction::Receiving)
+        {
+            message.correction
+        } else {
+            0
+        };
         if matches!(
             message.body,
             Body::Sync(_) | Body::FollowUp(_) | Body::DelayResp { .. }
         ) && let Some(candidate) = &mut self.rejected_master
             && message.source == candidate.source
         {
-            if let Err(reason) = candidate.receive(
-                message,
-                received,
-                sockets,
-                self.address,
-                self.endpoint,
-                self.source,
-            ) {
+            if let Err(reason) =
+                candidate.receive(message, received, correction, send_request, self.source)
+            {
                 self.lose(reason.into());
                 return;
             }
@@ -666,14 +717,9 @@ impl Relationship {
                     return;
                 }
                 let previous_timeline = follower.servo.timeline();
-                if let Err(reason) = follower.receive(
-                    message,
-                    received,
-                    sockets,
-                    self.address,
-                    self.endpoint,
-                    self.source,
-                ) {
+                if let Err(reason) =
+                    follower.receive(message, received, correction, send_request, self.source)
+                {
                     self.lose(reason.into());
                     return;
                 }
@@ -715,8 +761,8 @@ fn set_interval(request: i8, default: i8, log: &mut i8, interval: &mut Option<Du
 
 struct Exchange {
     created: Instant,
-    sync: Option<Instant>,
-    follow: Option<(u64, Option<u16>)>,
+    sync: Option<(Instant, i64)>,
+    follow: Option<(u64, i64, Option<u16>)>,
     request: Option<(u16, Instant)>,
     response: Option<u64>,
     epoch: Option<u32>,
@@ -761,9 +807,8 @@ impl Follower {
         &mut self,
         message: &Message,
         received: Instant,
-        sockets: &Sockets,
-        address: SocketAddr,
-        endpoint: Endpoint,
+        correction: i64,
+        send_request: impl FnOnce(Message) -> io::Result<Instant>,
         local: PortIdentity,
     ) -> Result<(), &'static str> {
         self.pending
@@ -788,7 +833,7 @@ impl Follower {
                 return Ok(());
             };
             if exchange.response.is_none() {
-                exchange.response = Some(time);
+                exchange.response = event_time(time, i128::from(correction));
             }
             self.complete(sync_sequence, received)?;
             return Ok(());
@@ -823,9 +868,9 @@ impl Follower {
                 {
                     self.latest_sync = Some(sequence);
                 }
-                exchange.sync = Some(received);
+                exchange.sync = Some((received, correction));
                 if message.flags & 0x0200 == 0 {
-                    exchange.follow = origin.nanos().map(|t| (t, None));
+                    exchange.follow = origin.nanos().map(|t| (t, 0, None));
                 }
                 self.delay_sequence = self.delay_sequence.wrapping_add(1);
                 let request = Message::new(
@@ -834,9 +879,9 @@ impl Follower {
                     SYNC_LOG,
                     Body::DelayReq(Timestamp::ZERO),
                 );
-                match sockets.send(address, endpoint, request) {
+                match send_request(request) {
                     Ok(sent) => exchange.request = Some((self.delay_sequence, sent)),
-                    Err(error) => debug!(?endpoint, %error, "PTP Delay_Req failed"),
+                    Err(error) => debug!(peer = ?self.source, %error, "PTP Delay_Req failed"),
                 }
             }
             Body::FollowUp(origin) if exchange.follow.is_none() => {
@@ -844,7 +889,7 @@ impl Follower {
                     Tlv::Follow(info) => Some(info.timebase),
                     _ => None,
                 });
-                exchange.follow = origin.nanos().map(|time| (time, indicator));
+                exchange.follow = origin.nanos().map(|time| (time, correction, indicator));
             }
             _ => (),
         }
@@ -856,7 +901,7 @@ impl Follower {
             return Ok(());
         };
         if exchange.sync.is_some()
-            && let Some((_, indicator)) = exchange.follow
+            && let Some((_, _, indicator)) = exchange.follow
             && self
                 .latest_pair
                 .is_none_or(|latest| (sequence.wrapping_sub(latest) as i16) > 0)
@@ -868,7 +913,7 @@ impl Follower {
             }
             exchange.epoch = Some(self.servo.timeline().epoch);
         }
-        let (Some(t2), Some((t1, _)), Some((_, t3)), Some(t4)) = (
+        let (Some((t2, sync)), Some((t1, follow, _)), Some((_, t3)), Some(t4)) = (
             exchange.sync,
             exchange.follow,
             exchange.request,
@@ -885,7 +930,18 @@ impl Follower {
         if epoch != Some(self.servo.timeline().epoch) {
             return Ok(());
         }
+        let Some(t1) = event_time(t1, i128::from(sync) + i128::from(follow)) else {
+            return Ok(());
+        };
         let Some(sample) = Sample::exchange(t1, t2, t3, t4, self.servo.rate()) else {
+            debug!(
+                sequence,
+                t1,
+                t4,
+                ?t2,
+                ?t3,
+                "PTP exchange outside delay limits"
+            );
             return Ok(());
         };
         if self.last_sample.is_some_and(|last| sample.host <= last) {
@@ -902,6 +958,10 @@ impl Follower {
         }
         Ok(())
     }
+}
+
+fn event_time(timestamp: u64, scaled_ns: i128) -> Option<u64> {
+    u64::try_from(i128::from(timestamp) + scaled_ns / 65536).ok()
 }
 
 #[cfg(test)]

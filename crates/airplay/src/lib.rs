@@ -17,6 +17,7 @@ mod raop;
 mod receiver;
 mod rtsp;
 mod session;
+mod speaker;
 mod srp;
 mod stream;
 mod sys;
@@ -27,6 +28,10 @@ use std::time::{Duration, Instant};
 
 pub use browse::Browser;
 pub use receiver::{Protocol, Receiver, ReceiverId};
+pub use speaker::{
+    AudioFormat, DecoderConfig, Flush, FramePosition, Presentation, SenderInfo, Speaker,
+    SpeakerEvent,
+};
 pub use stream::{Finishing, Stream};
 
 pub const SAMPLE_RATE: u32 = 44_100;

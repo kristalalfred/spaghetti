@@ -12,9 +12,10 @@ use windows_sys::Win32::Foundation::ERROR_CANCELLED;
 use windows_sys::Win32::NetworkManagement::Dns::{
     DNS_QUERY_REQUEST_VERSION1, DNS_RECORDW, DNS_SERVICE_BROWSE_REQUEST,
     DNS_SERVICE_BROWSE_REQUEST_0, DNS_SERVICE_CANCEL, DNS_SERVICE_INSTANCE,
-    DNS_SERVICE_RESOLVE_REQUEST, DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_PTR, DNS_TYPE_SRV,
-    DNS_TYPE_TEXT, DnsFree, DnsFreeRecordList, DnsServiceBrowse, DnsServiceBrowseCancel,
-    DnsServiceFreeInstance, DnsServiceResolve,
+    DNS_SERVICE_REGISTER_REQUEST, DNS_SERVICE_RESOLVE_REQUEST, DNS_TYPE_A, DNS_TYPE_AAAA,
+    DNS_TYPE_PTR, DNS_TYPE_SRV, DNS_TYPE_TEXT, DnsFree, DnsFreeRecordList, DnsServiceBrowse,
+    DnsServiceBrowseCancel, DnsServiceConstructInstance, DnsServiceDeRegister,
+    DnsServiceFreeInstance, DnsServiceRegister, DnsServiceResolve,
 };
 
 use crate::browse::{Event, InstanceKey, Kind, Shared};
@@ -647,4 +648,93 @@ unsafe fn text(string: *const u16) -> String {
         len += 1;
     }
     String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(string, len) })
+}
+
+pub(crate) struct Registration {
+    request: DNS_SERVICE_REGISTER_REQUEST,
+    _sender: Box<Sender<u32>>,
+    completion: mpsc::Receiver<u32>,
+    registered: bool,
+}
+
+unsafe extern "system" fn registered(
+    status: u32,
+    context: *const c_void,
+    instance: *const DNS_SERVICE_INSTANCE,
+) {
+    let sender = unsafe { &*context.cast::<Sender<u32>>() }.clone();
+    if !instance.is_null() {
+        unsafe { DnsServiceFreeInstance(instance) };
+    }
+    let _ = sender.send(status);
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if self.registered
+            && unsafe { DnsServiceDeRegister(&self.request, ptr::null_mut()) }
+                == DNS_REQUEST_PENDING as u32
+        {
+            let _ = self.completion.recv();
+        }
+        unsafe { DnsServiceFreeInstance(self.request.pServiceInstance) };
+    }
+}
+
+pub(crate) fn register(
+    kind: Kind,
+    name: &str,
+    port: u16,
+    txt: &Txt,
+) -> Result<Registration, String> {
+    let name = wide(&format!("{name}.{}.local", kind.service_type()));
+    let host = wide(&format!(
+        "{}.local",
+        std::env::var("COMPUTERNAME").map_err(|e| e.to_string())?
+    ));
+    let (keys, values): (Vec<_>, Vec<_>) = txt.0.iter().map(|(k, v)| (wide(k), wide(v))).unzip();
+    let pointers = |items: &[Vec<u16>]| items.iter().map(|s| s.as_ptr()).collect::<Vec<_>>();
+    let instance = unsafe {
+        DnsServiceConstructInstance(
+            name.as_ptr(),
+            host.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            port,
+            0,
+            0,
+            keys.len() as u32,
+            pointers(&keys).as_ptr(),
+            pointers(&values).as_ptr(),
+        )
+    };
+    if instance.is_null() {
+        return Err("DnsServiceConstructInstance failed".into());
+    }
+    let (sender, completion) = mpsc::channel::<u32>();
+    let mut sender = Box::new(sender);
+    let mut registration = Registration {
+        request: DNS_SERVICE_REGISTER_REQUEST {
+            Version: DNS_QUERY_REQUEST_VERSION1,
+            pServiceInstance: instance,
+            pRegisterCompletionCallback: Some(registered),
+            pQueryContext: ptr::from_mut(&mut *sender).cast(),
+            ..Default::default()
+        },
+        _sender: sender,
+        completion,
+        registered: false,
+    };
+    let mut status = unsafe { DnsServiceRegister(&registration.request, ptr::null_mut()) };
+    if status == DNS_REQUEST_PENDING as u32 {
+        status = registration.completion.recv().map_err(|e| e.to_string())?;
+    }
+    if status != 0 {
+        return Err(format!(
+            "DnsServiceRegister for {} failed ({status})",
+            kind.service_type()
+        ));
+    }
+    registration.registered = true;
+    Ok(registration)
 }

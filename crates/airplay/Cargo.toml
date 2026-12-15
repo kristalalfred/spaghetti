@@ -13,6 +13,8 @@ hkdf = "=0.12.4"
 num-bigint = "=0.4.8"
 plist = { version = "=1.10.3", default-features = false }
 sha2 = "=0.10.9"
+subtle = "=2.6.1"
+ed25519-dalek = { version = "=2.2.0", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

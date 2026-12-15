@@ -54,6 +54,31 @@ impl Tlv {
         Ok(Tlv(items))
     }
 
+    pub(crate) fn summary(body: &[u8]) -> String {
+        let items = match Self::decode(body) {
+            Ok(items) => items,
+            Err(reason) => return reason,
+        };
+        items
+            .0
+            .iter()
+            .map(|(kind, bytes)| match (*kind, bytes.as_slice()) {
+                (STATE, [state]) => format!("state=M{state}"),
+                (ERROR, [code]) => format!("error={code}"),
+                (METHOD, [1]) => "method=1 (Pair Setup with Auth, MFi)".into(),
+                (METHOD, [method]) => format!("method={method}"),
+                (FLAGS, [flags, rest @ ..]) if rest.len() <= 3 && rest.iter().all(|b| *b == 0) => {
+                    format!("flags={flags:#04x}")
+                }
+                (SALT, _) => format!("salt[{}]", bytes.len()),
+                (PUBLIC_KEY, _) => format!("public_key[{}]", bytes.len()),
+                (PROOF, _) => format!("proof[{}]", bytes.len()),
+                _ => format!("{kind:#04x}[{}]", bytes.len()),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     pub(crate) fn get(&self, kind: u8) -> Option<&[u8]> {
         self.0
             .iter()
@@ -65,6 +90,27 @@ impl Tlv {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_logs_show_states_and_lengths_without_key_material() {
+        assert_eq!(
+            Tlv::summary(&Tlv::encode(&[(STATE, &[1]), (METHOD, &[1])])),
+            "state=M1 method=1 (Pair Setup with Auth, MFi)"
+        );
+        let body = Tlv::encode(&[
+            (STATE, &[4]),
+            (METHOD, &[0]),
+            (FLAGS, &[16, 0, 0, 0]),
+            (SALT, &[1; 16]),
+            (PUBLIC_KEY, &[2; 384]),
+            (PROOF, &[3; 64]),
+            (5, b"secret"),
+        ]);
+        assert_eq!(
+            Tlv::summary(&body),
+            "state=M4 method=0 flags=0x10 salt[16] public_key[384] proof[64] 0x05[6]"
+        );
+    }
 
     #[test]
     fn items_encode_as_pyatv_tests_them() {

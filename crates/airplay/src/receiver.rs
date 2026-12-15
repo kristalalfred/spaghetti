@@ -237,6 +237,16 @@ pub(crate) struct Service {
 pub(crate) struct Txt(pub(crate) Vec<(String, String)>);
 
 impl Txt {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for (key, value) in &self.0 {
+            let entry = format!("{key}={value}");
+            bytes.push(u8::try_from(entry.len()).expect("DNS-SD TXT entry too long"));
+            bytes.extend_from_slice(entry.as_bytes());
+        }
+        bytes
+    }
+
     /// Claude: parses DNS-SD TXT record data: length-prefixed `key=value`
     /// strings, where a key without `=` has an empty value.
     #[cfg(any(unix, test))]

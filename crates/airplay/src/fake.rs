@@ -1192,7 +1192,7 @@ pub(crate) fn decode_audio(bytes: &[u8]) -> AudioPacket {
 
 /// Claude: reads an uncompressed ALAC frame, checking every field of its
 /// layout, and says whether it carries its count.
-fn decode_alac(payload: &[u8]) -> (bool, Vec<[i16; 2]>) {
+pub(crate) fn decode_alac(payload: &[u8]) -> (bool, Vec<[i16; 2]>) {
     let mut bits = BitReader {
         bytes: payload,
         bit: 0,

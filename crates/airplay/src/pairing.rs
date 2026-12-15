@@ -137,6 +137,68 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+#[derive(Default)]
+pub(crate) struct PairSetup(Option<srp::Server>);
+
+impl PairSetup {
+    pub(crate) fn answer(
+        &mut self,
+        body: &[u8],
+    ) -> Result<(Vec<u8>, Option<crate::hap::Channel>), String> {
+        let pending = self.0.take();
+        let request = Tlv::decode(body)?;
+        match request.get(tlv8::STATE) {
+            Some([M1])
+                if request.get(tlv8::METHOD) == Some(&[PAIR_SETUP])
+                    && request
+                        .get(tlv8::FLAGS)
+                        .and_then(|f| f.first())
+                        .is_some_and(|f| f & TRANSIENT != 0) =>
+            {
+                let server = loop {
+                    let mut salt = [0; SALT_LEN];
+                    let mut private = [0; srp::PRIVATE_LEN];
+                    getrandom::fill(&mut salt).map_err(|e| e.to_string())?;
+                    getrandom::fill(&mut private).map_err(|e| e.to_string())?;
+                    let server = srp::Server::new(USER, TRANSIENT_PIN, &salt, &private);
+                    if salt[0] != 0 && server.public[0] != 0 {
+                        break server;
+                    }
+                };
+                let body = Tlv::encode(&[
+                    (tlv8::STATE, &[M2]),
+                    (tlv8::SALT, &server.salt),
+                    (tlv8::PUBLIC_KEY, &server.public),
+                ]);
+                self.0 = Some(server);
+                Ok((body, None))
+            }
+            Some([M3]) => {
+                let verified = pending.and_then(|s| {
+                    s.verify(request.get(tlv8::PUBLIC_KEY)?, request.get(tlv8::PROOF)?)
+                });
+                let Some((proof, secret)) = verified else {
+                    return Ok((
+                        Tlv::encode(&[(tlv8::STATE, &[M4]), (tlv8::ERROR, &[2])]),
+                        None,
+                    ));
+                };
+                let keys = crate::hap::keys(
+                    &secret,
+                    "Control-Salt",
+                    "Control-Read-Encryption-Key",
+                    "Control-Write-Encryption-Key",
+                );
+                Ok((
+                    Tlv::encode(&[(tlv8::STATE, &[M4]), (tlv8::PROOF, &proof)]),
+                    Some(crate::hap::Channel::new(&keys)),
+                ))
+            }
+            _ => Err("expected transient pair setup".into()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

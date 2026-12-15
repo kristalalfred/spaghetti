@@ -62,6 +62,30 @@ unsafe extern "C" {
     fn DNSServiceRefSockFD(service: ServiceRef) -> c_int;
     fn DNSServiceProcessResult(service: ServiceRef) -> ErrorCode;
     fn DNSServiceRefDeallocate(service: ServiceRef);
+    fn DNSServiceRegister(
+        service: *mut ServiceRef,
+        flags: Flags,
+        interface: u32,
+        name: *const c_char,
+        service_type: *const c_char,
+        domain: *const c_char,
+        host: *const c_char,
+        port: u16,
+        txt_len: u16,
+        txt: *const u8,
+        reply: Option<
+            extern "C" fn(
+                ServiceRef,
+                Flags,
+                ErrorCode,
+                *const c_char,
+                *const c_char,
+                *const c_char,
+                *mut c_void,
+            ),
+        >,
+        context: *mut c_void,
+    ) -> ErrorCode;
     fn DNSServiceBrowse(
         service: *mut ServiceRef,
         flags: Flags,
@@ -545,4 +569,47 @@ fn socket_address(address: *const libc::sockaddr, interface: u32) -> Option<(IpA
         }
         _ => None,
     }
+}
+
+pub(crate) struct Registration(ServiceRef);
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        unsafe { DNSServiceRefDeallocate(self.0) };
+    }
+}
+
+pub(crate) fn register(
+    kind: Kind,
+    name: &str,
+    port: u16,
+    txt: &Txt,
+) -> Result<Registration, String> {
+    let name = CString::new(name).map_err(|e| e.to_string())?;
+    let service = CString::new(kind.service_type()).unwrap();
+    let data = txt.encode();
+    let mut handle = ptr::null_mut();
+    let status = unsafe {
+        DNSServiceRegister(
+            &mut handle,
+            0,
+            0,
+            name.as_ptr(),
+            service.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            port.to_be(),
+            data.len() as u16,
+            data.as_ptr(),
+            None,
+            ptr::null_mut(),
+        )
+    };
+    if status != 0 {
+        return Err(format!(
+            "DNSServiceRegister for {} failed ({status})",
+            kind.service_type()
+        ));
+    }
+    Ok(Registration(handle))
 }

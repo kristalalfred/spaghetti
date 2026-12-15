@@ -313,11 +313,28 @@ impl Ptp {
     /// when it wins the best master comparison against this clock, leading it
     /// otherwise. Dropping the `Peer` stops.
     pub(crate) fn add_peer(self: &Arc<Self>, local: SocketAddr, peer: Endpoint) -> Peer {
+        self.observe(local, peer, runtime::Direction::Sending)
+    }
+
+    pub(crate) fn add_source(self: &Arc<Self>, local: SocketAddr, peer: Endpoint) -> Peer {
+        self.observe(local, peer, runtime::Direction::Receiving)
+    }
+
+    fn observe(
+        self: &Arc<Self>,
+        local: SocketAddr,
+        peer: Endpoint,
+        direction: runtime::Direction,
+    ) -> Peer {
         let id = self.next_peer.fetch_add(1, Ordering::Relaxed);
         let timing = Arc::new(Mutex::new(Timing::Acquiring));
+        let observer = runtime::Observer {
+            timing: timing.clone(),
+            direction,
+        };
         if !self
             .control
-            .send(runtime::Command::Add(id, local, peer, timing.clone()))
+            .send(runtime::Command::Add(id, local, peer, observer))
         {
             *timing.lock().unwrap() = Timing::Lost("PTP thread has stopped".into());
         }
