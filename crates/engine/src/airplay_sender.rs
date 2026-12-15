@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use spaghetti_common::ipc_protocol::{FlowState, FlowStatus};
 
@@ -74,13 +74,7 @@ impl AirPlayOutput {
         let frequency = host_time::ticks_per_second();
         let receiver_name = receiver.to_string();
         let stream = airplay::Stream::start(browser, receiver, move |mut render| {
-            let before = Instant::now();
-            let now = host_time::now();
-            let after = Instant::now();
-            // Codex: these clocks share the host's monotonic time. The midpoint bounds
-            // sampling error by half the bracket, plus one rounded host tick.
-            let anchor = before + after.duration_since(before) / 2;
-            let output = host_ticks(render.play_at, anchor, now, frequency);
+            let (now, output) = host_time::sample(render.play_at, frequency);
             renderer.render(&mut render.channels, now, output);
         });
         let output = Self {
@@ -203,16 +197,6 @@ impl Renderer {
     }
 }
 
-fn host_ticks(play_at: Instant, anchor: Instant, now: u64, frequency: f64) -> u64 {
-    if let Some(ahead) = play_at.checked_duration_since(anchor) {
-        now.saturating_add((ahead.as_secs_f64() * frequency).round() as u64)
-    } else {
-        now.saturating_sub(
-            (anchor.duration_since(play_at).as_secs_f64() * frequency).round() as u64,
-        )
-    }
-}
-
 fn flow_status(transport: &airplay::Status, meter: &FlowMeter, receiver: &str) -> FlowStatus {
     let mut status = meter.status(Link::Connected {
         peer: Some(receiver.to_string()),
@@ -251,24 +235,6 @@ mod tests {
                 finish_delay(&playout),
                 Duration::from_millis(expected_ms),
                 "{offset:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn instant_conversion_preserves_future_and_past_offsets() {
-        let anchor = Instant::now();
-        let now = (1u64 << 56) + 77;
-        for frequency in [24_000_000.0, 1_000_000_000.0] {
-            let delta = Duration::from_secs(2);
-            let ticks = (2.0 * frequency) as u64;
-            assert_eq!(
-                host_ticks(anchor + delta, anchor, now, frequency),
-                now + ticks
-            );
-            assert_eq!(
-                host_ticks(anchor - delta, anchor, now, frequency),
-                now - ticks
             );
         }
     }

@@ -57,6 +57,7 @@ windows-core = "0.61"
 libc = "0.2"
 
 [dev-dependencies]
+airplay = { path = "../airplay", features = ["test-support"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 
 [build-dependencies]

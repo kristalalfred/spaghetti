@@ -6,7 +6,7 @@
 //! with in 100 ns units.
 
 use std::ops::{Add, Sub};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(target_vendor = "apple")]
 mod clock {
@@ -75,6 +75,25 @@ pub fn now() -> u64 {
     clock::now()
 }
 
+pub fn sample(at: Instant, frequency: f64) -> (u64, u64) {
+    let before = Instant::now();
+    let now = now();
+    let after = Instant::now();
+    // Codex: the midpoint bounds sampling error by half the bracket plus one host tick.
+    let anchor = before + after.duration_since(before) / 2;
+    (now, host_ticks(at, anchor, now, frequency))
+}
+
+fn host_ticks(play_at: Instant, anchor: Instant, now: u64, frequency: f64) -> u64 {
+    if let Some(ahead) = play_at.checked_duration_since(anchor) {
+        now.saturating_add((ahead.as_secs_f64() * frequency).round() as u64)
+    } else {
+        now.saturating_sub(
+            (anchor.duration_since(play_at).as_secs_f64() * frequency).round() as u64,
+        )
+    }
+}
+
 pub fn ticks_per_second() -> f64 {
     let (numer, denom) = ratio();
     1e9 * denom as f64 / numer as f64
@@ -135,6 +154,24 @@ impl Sub<Duration> for HostTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instant_conversion_preserves_future_and_past_offsets() {
+        let anchor = Instant::now();
+        let now = (1u64 << 56) + 77;
+        for frequency in [24_000_000.0, 1_000_000_000.0] {
+            let delta = Duration::from_secs(2);
+            let ticks = (2.0 * frequency) as u64;
+            assert_eq!(
+                host_ticks(anchor + delta, anchor, now, frequency),
+                now + ticks
+            );
+            assert_eq!(
+                host_ticks(anchor - delta, anchor, now, frequency),
+                now - ticks
+            );
+        }
+    }
 
     #[test]
     fn nanos_round_trip_through_ticks() {

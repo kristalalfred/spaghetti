@@ -1,13 +1,11 @@
-//! Claude: Opus through libopus, which encodes and decodes at 48 kHz, and
-//! AAC through Media Foundation. A source at a rate the encoder does not take
-//! is resampled first, without the resampler's delay, so packets keep the
-//! timing of what was captured; AAC decoded at another rate is resampled to
-//! `DECODED_RATE` with the delay kept, so each unit after the first decodes
-//! to its whole length. libopus decodes every frame of a packet, the encoder's
+//! Codex: Opus through libopus at 48 kHz and AAC and ALAC through Media Foundation.
+//! Encoding and AirPlay decoding drop the resampler delay to preserve timestamps.
+//! SRT keeps it so units after the first decode to their whole length.
+//! libopus decodes every frame of a packet, the encoder's
 //! look-ahead of `OPUS_DELAY_FRAMES` included, so decoded frames end where
 //! the packet's span ends from the first packet on.
 
-mod aac;
+mod media_foundation;
 
 use opus::{Application, Bitrate, Channels};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
@@ -95,7 +93,7 @@ impl Converter {
 
 enum Encoding {
     Opus(opus::Encoder),
-    Aac(aac::AacEncoder),
+    Aac(media_foundation::AacEncoder),
 }
 
 /// Claude: encodes interleaved stereo f32 at a source's rate into packets of
@@ -124,7 +122,7 @@ impl Encoder {
                     .map_err(|e| format!("set the {codec} bitrate: {e}"))?;
                 Encoding::Opus(opus)
             }
-            Codec::Aac => Encoding::Aac(aac::AacEncoder::new(format, codec.bitrate())?),
+            Codec::Aac => Encoding::Aac(media_foundation::AacEncoder::new(format, codec.bitrate())?),
         };
         let converter = (format.sample_rate != source_rate)
             .then(|| {
@@ -191,8 +189,8 @@ impl Encoder {
 
 enum Decoding {
     Opus(opus::Decoder),
-    Aac {
-        aac: aac::AacDecoder,
+    MediaFoundation {
+        decoder: media_foundation::AudioDecoder,
         converter: Option<Box<Converter>>,
         decoded: Vec<f32>,
     },
@@ -201,7 +199,6 @@ enum Decoding {
 /// Claude: decodes one stream's packets to interleaved f32 at `DECODED_RATE`,
 /// keeping the stream's channel count.
 pub struct Decoder {
-    codec: Codec,
     decoding: Decoding,
     channels: usize,
     pcm: Vec<f32>,
@@ -225,28 +222,58 @@ impl Decoder {
                         .map_err(|e| format!("create the {codec} decoder: {e}"))?,
                 )
             }
-            Codec::Aac => Decoding::Aac {
-                aac: aac::AacDecoder::new(format)?,
-                converter: (format.sample_rate != DECODED_RATE)
-                    .then(|| {
-                        Converter::new(
-                            f64::from(format.sample_rate),
-                            f64::from(DECODED_RATE),
-                            channels,
-                            codec.frames_per_packet() as usize,
-                            false,
-                        )
-                        .map(Box::new)
-                    })
-                    .transpose()?,
-                decoded: Vec::new(),
-            },
+            Codec::Aac => return Self::media_foundation(
+                format, codec.frames_per_packet(), media_foundation::AudioDecoder::new(format)?, false,
+            ),
         };
         Ok(Self {
-            codec,
             decoding,
             channels,
             pcm: vec![0.0; MAX_DECODED_FRAMES * channels],
+        })
+    }
+
+    pub fn airplay(audio: airplay::AudioFormat) -> Result<Self, String> {
+        let format = StreamFormat {
+            sample_rate: audio.sample_rate,
+            channels: audio.channels,
+        };
+        let frames = audio.samples_per_frame;
+        let decoder = match audio.decoder {
+            airplay::DecoderConfig::AacLc { audio_specific_config } => {
+                media_foundation::AudioDecoder::aac(format, frames, audio_specific_config)?
+            }
+            airplay::DecoderConfig::Alac { magic_cookie } => {
+                media_foundation::AudioDecoder::alac(format, frames, magic_cookie)
+                    .map_err(|e| format!("Media Foundation ALAC decoder unavailable: {e}"))?
+            }
+        };
+        Self::media_foundation(format, frames, decoder, true)
+    }
+
+    fn media_foundation(
+        format: StreamFormat,
+        frames: u32,
+        decoder: media_foundation::AudioDecoder,
+        aligned: bool,
+    ) -> Result<Self, String> {
+        let channels = usize::from(format.channels);
+        let converter = (format.sample_rate != DECODED_RATE)
+            .then(|| {
+                Converter::new(
+                    f64::from(format.sample_rate),
+                    f64::from(DECODED_RATE),
+                    channels,
+                    frames as usize,
+                    aligned,
+                )
+                .map(Box::new)
+            })
+            .transpose()?;
+        Ok(Self {
+            decoding: Decoding::MediaFoundation { decoder, converter, decoded: Vec::new() },
+            channels,
+            pcm: Vec::new(),
         })
     }
 
@@ -258,27 +285,27 @@ impl Decoder {
         match &mut self.decoding {
             Decoding::Opus(opus) => {
                 let room = if packet.is_empty() {
-                    self.codec.frames_per_packet() as usize
+                    Codec::Opus.frames_per_packet() as usize
                 } else {
                     MAX_DECODED_FRAMES
                 };
                 let frames = opus
                     .decode_float(packet, &mut self.pcm[..room * self.channels], false)
-                    .map_err(|e| format!("{} decode failed: {e}", self.codec))?;
+                    .map_err(|e| format!("Opus decode failed: {e}"))?;
                 out.extend_from_slice(&self.pcm[..frames * self.channels]);
             }
-            Decoding::Aac { .. } if packet.is_empty() => {}
-            Decoding::Aac {
-                aac,
+            Decoding::MediaFoundation { .. } if packet.is_empty() => {}
+            Decoding::MediaFoundation {
+                decoder,
                 converter,
                 decoded,
             } => match converter {
                 Some(converter) => {
                     decoded.clear();
-                    aac.decode(packet, decoded)?;
+                    decoder.decode(packet, decoded)?;
                     converter.push(decoded, out)?;
                 }
-                None => aac.decode(packet, out)?,
+                None => decoder.decode(packet, out)?,
             },
         }
         Ok((out.len() - before) / self.channels)

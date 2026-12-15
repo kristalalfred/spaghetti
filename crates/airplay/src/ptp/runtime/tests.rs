@@ -325,6 +325,28 @@ fn a_failed_partial_bind_rolls_back_all_sockets() {
 }
 
 #[test]
+fn one_clock_receives_from_a_source_while_sending_to_a_different_peer() {
+    static REGISTRY: Registry = Registry::new();
+    let source = Ptp::bind(config(100)).unwrap();
+    let input = REGISTRY.acquire(config(200)).unwrap();
+    let output = REGISTRY.acquire(config(200)).unwrap();
+    let sink = Ptp::bind(config(250)).unwrap();
+    assert!(Arc::ptr_eq(&input, &output));
+    let local = address(false);
+    let sending = source.add_peer(local, input.endpoint(local));
+    let incoming = input.add_source(local, source.endpoint(local));
+    let outgoing = output.add_peer(local, sink.endpoint(local));
+    let receiving = sink.add_source(local, output.endpoint(local));
+    assert_eq!(settle(&incoming).timeline().clock, source.identity());
+    assert_eq!(settle(&sending).timeline().clock, source.identity());
+    assert_eq!(settle(&outgoing).timeline().clock, output.identity());
+    assert_eq!(settle(&receiving).timeline().clock, output.identity());
+    drop(incoming);
+    drop(input);
+    assert_eq!(settle(&outgoing).timeline().clock, output.identity());
+}
+
+#[test]
 fn independent_peers_steps_grandmaster_changes_and_silence() {
     let leader = Ptp::bind(config(100)).unwrap();
     let middle = Ptp::bind(config(200)).unwrap();

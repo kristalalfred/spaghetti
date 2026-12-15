@@ -60,7 +60,7 @@ impl Browser {
     }
 
     /// Claude: a browser that learns only what a test tells it.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn offline() -> Browser {
         Browser {
             shared: Arc::new(Shared::new()),

@@ -4,6 +4,8 @@ mod control;
 mod flush;
 mod format;
 mod fp_setup;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod loopback;
 mod timing;
 
 use std::io;
@@ -63,8 +65,9 @@ impl Speaker {
     ) -> Result<Self, String> {
         let mut server = Server {
             info: Advertisement::new(name)?,
-            clock: Ptp::shared()?,
-            #[cfg(test)]
+            clock: Ptp::shared()
+                .map_err(|e| format!("AirPlay PTP needs UDP ports 319 and 320: {e}"))?,
+            #[cfg(any(test, feature = "test-support"))]
             endpoint: None,
             volume: -15.0,
             emit: Box::new(emit),

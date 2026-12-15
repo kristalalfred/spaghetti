@@ -284,7 +284,7 @@ pub(crate) struct Settings {
     /// Claude: the clock a buffered stream times with and where the
     /// receiver's clock is, or why there is no clock, in place of the
     /// process's clock on PTP's ports and the receiver's on its address.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) timing: Option<Result<(Arc<Ptp>, Endpoint), String>>,
 }
 
@@ -306,7 +306,7 @@ impl Settings {
             startup_budget: Duration::from_secs(8),
             #[cfg(test)]
             failing_sends: Arc::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             timing: None,
         })
     }
@@ -598,7 +598,7 @@ impl Connector<'_> {
     }
 
     fn clock(&self) -> Result<Arc<Ptp>, String> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(timing) = &self.settings.timing {
             return timing.clone().map(|(clock, _)| clock);
         }
@@ -607,7 +607,7 @@ impl Connector<'_> {
 
     /// Claude: where the receiver at `address` keeps its PTP clock.
     fn receiver_clock(&self, address: SocketAddr) -> Endpoint {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(Ok((_, endpoint))) = &self.settings.timing {
             return *endpoint;
         }

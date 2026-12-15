@@ -8,6 +8,7 @@ use spaghetti_common::ipc_protocol::{
     AirPlayReceiverInfo, AirPlaySupport, FlowState, FlowStatus, PeerRef,
 };
 
+use crate::airplay_receiver::AirPlaySource;
 use crate::airplay_sender::AirPlayOutput;
 use crate::audio;
 use crate::bus::{self, DeviceBus};
@@ -28,6 +29,7 @@ use crate::webrtc_receiver::WebRtcSource;
 
 enum Source {
     Tap(TapSource),
+    AirPlay(AirPlaySource),
     Srt(SrtSource),
     WebRtc(WebRtcSource),
     Program(ProgramSource),
@@ -41,6 +43,9 @@ impl Source {
                 let (tapped, mode) = spec.tap().expect("matched a tap");
                 TapSource::create(source_id, tapped, mode).map(Self::Tap)
             }
+            SourceSpec::AirPlay { name, lead_ms } => {
+                AirPlaySource::open(name, *lead_ms).map(Self::AirPlay)
+            }
             SourceSpec::Srt(socket) => SrtSource::open(socket).map(Self::Srt),
             SourceSpec::WebRtc(peer) => WebRtcSource::open(peer).map(Self::WebRtc),
             SourceSpec::Program { input } => programs
@@ -53,6 +58,7 @@ impl Source {
     fn timing(&mut self) -> Result<SourceTiming, String> {
         match self {
             Self::Tap(tap) => tap.timing(),
+            Self::AirPlay(input) => Ok(input.timing()),
             Self::Srt(srt) => Ok(srt.timing()),
             Self::WebRtc(webrtc) => Ok(webrtc.timing()),
             Self::Program(program) => Ok(program.timing()),
@@ -63,6 +69,7 @@ impl Source {
     fn add_sink(&mut self, ring: Arc<Ring>) -> Result<usize, String> {
         match self {
             Self::Tap(tap) => tap.add_sink(ring),
+            Self::AirPlay(input) => input.add_sink(ring),
             Self::Srt(srt) => srt.add_sink(ring),
             Self::WebRtc(webrtc) => webrtc.add_sink(ring),
             Self::Program(program) => program.add_sink(ring),
@@ -73,6 +80,7 @@ impl Source {
     fn remove_sink(&mut self, slot: usize) {
         match self {
             Self::Tap(tap) => tap.remove_sink(slot),
+            Self::AirPlay(input) => input.remove_sink(slot),
             Self::Srt(srt) => srt.remove_sink(slot),
             Self::WebRtc(webrtc) => webrtc.remove_sink(slot),
             Self::Program(program) => program.remove_sink(slot),
@@ -83,6 +91,7 @@ impl Source {
     fn label(&self) -> &str {
         match self {
             Self::Tap(tap) => &tap.label,
+            Self::AirPlay(input) => &input.label,
             Self::Srt(srt) => &srt.label,
             Self::WebRtc(webrtc) => &webrtc.label,
             Self::Program(program) => &program.label,
@@ -90,21 +99,16 @@ impl Source {
         }
     }
 
-    fn status(&self) -> FlowStatus {
-        match self {
+    fn snapshot(&self) -> (FlowStatus, Option<crate::AirPlaySender>, Option<String>) {
+        let status = match self {
+            Self::AirPlay(input) => return input.snapshot(),
+            Self::Input(input) => return (input.status(), None, input.failure()),
             Self::Tap(tap) => tap.status(),
             Self::Srt(srt) => srt.status(),
             Self::WebRtc(webrtc) => webrtc.status(),
             Self::Program(program) => program.status(),
-            Self::Input(input) => input.status(),
-        }
-    }
-
-    fn failure(&self) -> Option<String> {
-        match self {
-            Self::Input(input) => input.failure(),
-            Self::Tap(_) | Self::Srt(_) | Self::WebRtc(_) | Self::Program(_) => None,
-        }
+        };
+        (status, None, None)
     }
 
     fn peer(&self) -> Option<&PeerLink> {
@@ -313,17 +317,37 @@ impl Router {
         Ok(())
     }
 
+    pub fn set_airplay_lead(&mut self, source_id: u32, lead_ms: u32) -> Result<(), String> {
+        let entry = self.sources.get_mut(&source_id)
+            .ok_or_else(|| format!("source {source_id} not found"))?;
+        let (Source::AirPlay(input), SourceSpec::AirPlay { lead_ms: lead, .. }) =
+            (&entry.source, &mut entry.spec)
+        else {
+            return Err(format!("source {source_id} is not an AirPlay receiver"));
+        };
+        input.set_lead(lead_ms);
+        *lead = lead_ms;
+        Ok(())
+    }
+
     pub fn list_sources(&self) -> Vec<SourceInfo> {
         self.sources
             .iter()
-            .map(|(&id, entry)| SourceInfo {
-                source_id: id,
-                spec: entry.spec.clone(),
-                tag: entry.tag.clone(),
-                label: entry.source.label().to_string(),
-                status: self.source_status(id, &entry.source),
-                failure: entry.source.failure(),
-                local_description: entry.source.peer().and_then(PeerLink::local_description),
+            .map(|(&id, entry)| {
+                let (mut status, airplay_sender, failure) = entry.source.snapshot();
+                if matches!(entry.source, Source::Tap(_)) && status.state == FlowState::Idle {
+                    status = self.bus_status(id).unwrap_or(status);
+                }
+                SourceInfo {
+                    source_id: id,
+                    spec: entry.spec.clone(),
+                    tag: entry.tag.clone(),
+                    label: entry.source.label().to_string(),
+                    status,
+                    airplay_sender,
+                    failure,
+                    local_description: entry.source.peer().and_then(PeerLink::local_description),
+                }
             })
             .collect()
     }
@@ -573,17 +597,12 @@ impl Router {
 
     /// Claude: a tap's own capture says nothing about the routes its device
     /// buses mix, so a tap that only feeds buses reports the busiest of those.
-    fn source_status(&self, source_id: u32, source: &Source) -> FlowStatus {
-        let status = source.status();
-        if !matches!(source, Source::Tap(_)) || status.state != FlowState::Idle {
-            return status;
-        }
+    fn bus_status(&self, source_id: u32) -> Option<FlowStatus> {
         self.routes
             .values()
             .filter(|route| route.source_id == source_id && matches!(route.path, Path::Bus { .. }))
             .map(|route| route.path.status())
             .max_by_key(|status| status.bytes)
-            .unwrap_or(status)
     }
 
     /// Claude: starts measuring how much later than `calibration.reference`
@@ -895,6 +914,7 @@ fn validate_schedule_source(source: &SourceSpec, destination: &Destination) -> R
     let dated = match source {
         SourceSpec::Tap { .. }
         | SourceSpec::TapAll { .. }
+        | SourceSpec::AirPlay { .. }
         | SourceSpec::WebRtc(_)
         | SourceSpec::Program { .. }
         | SourceSpec::Input { .. } => true,
@@ -982,6 +1002,9 @@ impl Router {
         }
     }
 }
+
+#[cfg(test)]
+mod airplay_tests;
 
 #[cfg(test)]
 mod tests {

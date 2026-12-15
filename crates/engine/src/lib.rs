@@ -8,6 +8,7 @@
 #[cfg(target_vendor = "apple")]
 mod abl;
 mod adts;
+mod airplay_receiver;
 mod airplay_sender;
 mod calibration;
 mod clock;
@@ -62,6 +63,7 @@ pub use program_io::{
     MIN_PROGRAM_RATE, ProgramInput, ProgramOutput,
 };
 pub use router::{Router, list_airplay_receivers};
+pub use spaghetti_common::ipc_protocol::AirPlaySender;
 pub use spec::{Destination, InProcess, Playback, RouteInfo, SourceInfo, SourceSpec};
 
 #[cfg(target_os = "macos")]

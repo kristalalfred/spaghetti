@@ -56,13 +56,17 @@ enum Command {
         #[arg(short, long)]
         mute: bool,
     },
-    /// Receive AAC in MPEG-TS over SRT as a source
+    #[command(about = "Receive AirPlay or SRT as a source")]
     Receive {
-        /// srt://:PORT to listen, or srt://HOST:PORT to call
+        #[arg(help = "airplay://NAME, srt://:PORT to listen, or srt://HOST:PORT to call")]
         url: String,
+        #[arg(long, value_name = "MS", help = "AirPlay lead in milliseconds [default: 250]. Match route --delay to this lead")]
+        lead: Option<u32>,
         #[command(flatten)]
         srt: SrtArgs,
     },
+    #[command(name = "airplay-lead", about = "Change an AirPlay source's lead in milliseconds")]
+    AirPlayLead { source_id: u32, lead_ms: u32 },
     /// Remove a source and its routes
     Unsource {
         /// Source ID to remove
@@ -236,6 +240,22 @@ fn check_volume(volume: f32) -> Result<(), &'static str> {
     }
 }
 
+fn receive_source(url: &str, lead: Option<u32>, srt: &SrtArgs) -> Result<SourceSpec, String> {
+    if let Some(name) = url.strip_prefix("airplay://") {
+        if name.trim().is_empty() {
+            return Err("airplay:// requires a receiver name".into());
+        }
+        if srt.is_set() {
+            return Err("--latency and --passphrase apply only to srt:// sources".into());
+        }
+        Ok(SourceSpec::AirPlay { name: name.into(), lead_ms: lead.unwrap_or(250) })
+    } else if lead.is_some() {
+        Err("--lead applies only to airplay:// sources".into())
+    } else {
+        Ok(SourceSpec::Srt(srt.socket(url)?))
+    }
+}
+
 fn route_destination(
     target: &str,
     delay: Option<u32>,
@@ -384,8 +404,16 @@ fn run_command(cmd: Command, out: Output) -> Result<(), Box<dyn Error>> {
             create_source(&mut stream, out, spec)?;
         }
 
-        Command::Receive { url, srt } => {
-            create_source(&mut stream, out, SourceSpec::Srt(srt.socket(&url)?))?;
+        Command::Receive { url, lead, srt } => {
+            create_source(&mut stream, out, receive_source(&url, lead, &srt)?)?;
+        }
+
+        Command::AirPlayLead { source_id, lead_ms } => {
+            let request = Request::SetAirPlayLead { source_id, lead_ms };
+            let Response::Ok = client::request(&mut stream, &request)? else {
+                return Err(UNEXPECTED.into());
+            };
+            out.note(format_args!("Source {source_id} lead set to {lead_ms} ms."));
         }
 
         Command::Unsource { source_id } => {
@@ -655,6 +683,22 @@ mod tests {
             model: None,
             support: AirPlaySupport::Supported,
         }
+    }
+
+    #[test]
+    fn receiving_airplay_takes_a_lead_and_no_srt_options() {
+        let url = "airplay://Dining room";
+        for (lead, expected) in [(None, 250), (Some(2500), 2500)] {
+            assert_eq!(receive_source(url, lead, &srt()).unwrap(), SourceSpec::AirPlay {
+                name: "Dining room".into(), lead_ms: expected,
+            });
+        }
+        assert!(receive_source("airplay://  ", None, &srt()).is_err());
+        assert!(receive_source("srt://:7777", Some(500), &srt()).is_err());
+        let latency = SrtArgs { latency: Some(200), ..srt() };
+        assert!(receive_source(url, None, &latency).is_err());
+        let cli = Cli::try_parse_from(["spaghetti", "airplay-lead", "1", "2500"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::AirPlayLead { source_id: 1, lead_ms: 2500 })));
     }
 
     #[test]

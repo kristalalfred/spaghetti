@@ -253,7 +253,7 @@ unsafe extern "C" fn packet_input(
 /// Claude: decodes one stream's packets to interleaved f32 at `DECODED_RATE`,
 /// keeping the stream's channel count.
 pub struct Decoder {
-    codec: Codec,
+    name: String,
     converter: Converter,
     channels: u32,
     pcm: Vec<f32>,
@@ -264,20 +264,51 @@ impl Decoder {
         if format.channels == 0 {
             return Err(format!("{codec} stream declares no channels"));
         }
+        Self::from_description(codec.to_string(), description(codec, format))
+    }
+
+    pub fn airplay(format: airplay::AudioFormat) -> Result<Self, String> {
+        let mut input = description(Codec::Aac, StreamFormat {
+            sample_rate: format.sample_rate,
+            channels: format.channels,
+        });
+        input.mFramesPerPacket = format.samples_per_frame;
+        let airplay::DecoderConfig::Alac { magic_cookie } = format.decoder else {
+            return Self::from_description("AAC".into(), input);
+        };
+        input.mFormatID = kAudioFormatAppleLossless;
+        input.mFormatFlags = match magic_cookie[5] {
+            16 => kAppleLosslessFormatFlag_16BitSourceData,
+            24 => kAppleLosslessFormatFlag_24BitSourceData,
+            depth => return Err(format!("unsupported ALAC depth {depth}")),
+        };
+        let decoder = Self::from_description("ALAC".into(), input)?;
+        let status = unsafe {
+            AudioConverterSetProperty(
+                decoder.converter.0,
+                kAudioConverterDecompressionMagicCookie,
+                magic_cookie.len() as u32,
+                magic_cookie.as_ptr().cast(),
+            )
+        };
+        if status != 0 {
+            return Err(format!("configure ALAC decoder: {status}"));
+        }
+        Ok(decoder)
+    }
+
+    fn from_description(name: String, input: AudioStreamBasicDescription) -> Result<Self, String> {
         let output_rate = f64::from(DECODED_RATE);
-        let converter = Converter::new(
-            &description(codec, format),
-            &pcm_format(output_rate, u32::from(format.channels)),
-        )?;
-        let packet_frames = codec.frames_per_packet() as usize;
-        let frames = (packet_frames as f64 * output_rate / f64::from(format.sample_rate)).ceil()
-            as usize
+        let channels = input.mChannelsPerFrame;
+        let converter = Converter::new(&input, &pcm_format(output_rate, channels))?;
+        let packet_frames = input.mFramesPerPacket as usize;
+        let frames = (packet_frames as f64 * output_rate / input.mSampleRate).ceil() as usize
             + packet_frames;
         Ok(Self {
-            codec,
+            name,
             converter,
-            channels: u32::from(format.channels),
-            pcm: vec![0.0; frames * usize::from(format.channels)],
+            channels,
+            pcm: vec![0.0; frames * channels as usize],
         })
     }
 
@@ -312,7 +343,7 @@ impl Decoder {
             )
         };
         if status != 0 && status != DRAINED {
-            return Err(format!("{} decode failed: {status}", self.codec));
+            return Err(format!("{} decode failed: {status}", self.name));
         }
         out.extend_from_slice(&self.pcm[..frames as usize * self.channels as usize]);
         Ok(frames as usize)

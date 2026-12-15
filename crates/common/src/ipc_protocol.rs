@@ -24,7 +24,7 @@ impl TapMode {
 
 /// Claude: changes whenever a request or response changes shape, so a client
 /// can refuse a daemon it does not speak.
-pub const IPC_VERSION: u32 = 5;
+pub const IPC_VERSION: u32 = 6;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
@@ -36,6 +36,7 @@ pub enum Request {
     /// Replace the processes a tap source names, those it mixes or for a
     /// `TapAll` those it leaves out, keeping its routes running.
     SetTapProcesses { source_id: u32, pids: Vec<u32> },
+    SetAirPlayLead { source_id: u32, lead_ms: u32 },
     ListSources,
     CreateRoute { source_id: u32, destination: Destination, volume: f32 },
     DestroyRoute { route_id: u32 },
@@ -90,6 +91,7 @@ pub enum SourceSpec {
         device_uid: Option<String>,
         mode: TapMode,
     },
+    AirPlay { name: String, lead_ms: u32 },
     /// AAC in MPEG-TS received over SRT.
     Srt(SrtSocket),
     /// Opus received from one WebRTC peer, decoded to 48 kHz stereo.
@@ -102,7 +104,7 @@ pub enum Destination {
     /// A Core Audio output device, by UID. With `delay_ms`, each frame sounds
     /// that long after its source captured it, so routes with one delay play
     /// in step, on this Mac and on Macs receiving the source over WebRTC.
-    /// Taps and WebRTC sources date their frames; SRT sources do not.
+    /// Codex: SRT sources cannot date their frames.
     Device {
         uid: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -249,13 +251,23 @@ pub struct AppInfo {
     pub pids: Vec<u32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AirPlaySender {
+    pub name: Option<String>,
+    pub model: Option<String>,
+    pub volume_db: f64,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SourceInfo {
     pub source_id: u32,
     pub spec: SourceSpec,
     pub tag: Option<String>,
-    /// The tapped app's name, the SRT endpoint, or the WebRTC link.
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub airplay_sender: Option<AirPlaySender>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
     pub status: FlowStatus,
     /// A WebRTC peer's offer or answer, once it has one.
     pub local_description: Option<String>,
@@ -456,7 +468,7 @@ mod tests {
             let destination: Destination = serde_json::from_str(encoded).unwrap();
             golden(&destination, encoded);
         }
-        assert_eq!(IPC_VERSION, 5);
+        assert_eq!(IPC_VERSION, 6);
     }
 
     #[test]
@@ -560,6 +572,8 @@ mod tests {
                 spec: SourceSpec::WebRtc(answering()),
                 tag: None,
                 label: "link-7".into(),
+                airplay_sender: None,
+                failure: None,
                 status: connecting(),
                 local_description: Some("v=0\r\n".into()),
             },

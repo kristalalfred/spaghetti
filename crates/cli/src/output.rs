@@ -111,6 +111,7 @@ pub fn print_sources(sources: &[SourceInfo]) {
         .map(|source| match &source.spec {
             SourceSpec::Tap { mode, .. } => format!("tap ({})", mode.label()),
             SourceSpec::TapAll { mode, .. } => format!("tap-all ({})", mode.label()),
+            SourceSpec::AirPlay { lead_ms, .. } => format!("airplay ({lead_ms} ms)"),
             SourceSpec::Srt(_) => "srt".to_string(),
             SourceSpec::WebRtc(peer) => format!("webrtc ({})", role_label(peer.role)),
         })
@@ -120,12 +121,21 @@ pub fn print_sources(sources: &[SourceInfo]) {
     println!("{:<6} {:<kind_w$} {:<label_w$} STATE", "ID", "KIND", "LABEL");
     println!("{}", "-".repeat(kind_w + label_w + 20));
     for (source, kind) in sources.iter().zip(&kinds) {
+        let mut state = state_label(matches!(source.spec, SourceSpec::WebRtc(_)), &source.status);
+        if let Some(reason) = &source.failure {
+            state.push_str(&format!("  {reason}"));
+        }
+        if let Some(sender) = &source.airplay_sender {
+            let name = sender.name.as_deref().or(source.status.peer.as_deref()).unwrap_or("unknown");
+            let model = sender.model.as_deref().unwrap_or("unknown");
+            state.push_str(&format!("  {name} ({model})  {:.1} dB", sender.volume_db));
+        }
         println!(
             "{:<6} {:<kind_w$} {:<label_w$} {}",
             source.source_id,
             kind,
             source.label,
-            state_label(matches!(source.spec, SourceSpec::WebRtc(_)), &source.status)
+            state
         );
     }
 }
@@ -291,6 +301,8 @@ pub struct SourceJson<'a> {
     tag: Option<&'a str>,
     #[serde(flatten)]
     spec: EndpointJson<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<&'a str>,
     status: FlowJson<'a>,
 }
 
@@ -300,6 +312,7 @@ impl<'a> From<&'a SourceInfo> for SourceJson<'a> {
             source_id: source.source_id,
             label: &source.label,
             tag: source.tag.as_deref(),
+            failure: source.failure.as_deref(),
             spec: match &source.spec {
                 SourceSpec::Tap { pids, mode } => EndpointJson::Tap {
                     pids,
@@ -313,6 +326,11 @@ impl<'a> From<&'a SourceInfo> for SourceJson<'a> {
                     except,
                     device_uid: device_uid.as_deref(),
                     mode: mode.label(),
+                },
+                SourceSpec::AirPlay { name, lead_ms } => EndpointJson::AirPlaySource {
+                    name,
+                    lead_ms: *lead_ms,
+                    sender: source.airplay_sender.as_ref(),
                 },
                 SourceSpec::Srt(socket) => EndpointJson::srt(socket),
                 SourceSpec::WebRtc(peer) => EndpointJson::webrtc(peer),
@@ -386,6 +404,12 @@ enum EndpointJson<'a> {
         delay_ms: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         latency_offset_ms: Option<i32>,
+    },
+    #[serde(rename = "airplay")]
+    AirPlaySource {
+        name: &'a str,
+        lead_ms: u32,
+        sender: Option<&'a spaghetti_common::ipc_protocol::AirPlaySender>,
     },
     #[serde(rename = "airplay")]
     AirPlay {
@@ -502,6 +526,8 @@ mod tests {
             spec,
             tag: tag.map(String::from),
             label: "Music".into(),
+            airplay_sender: None,
+            failure: None,
             status: flowing(None),
             local_description: None,
         };
@@ -523,6 +549,28 @@ mod tests {
             local_description: Some("v=0\r\n".into()),
         };
         serde_json::to_string(&RouteJson::from(&route)).unwrap()
+    }
+
+    #[test]
+    fn airplay_sources_include_the_sender_and_its_level() {
+        let source = SourceInfo {
+            source_id: 7,
+            spec: SourceSpec::AirPlay { name: "Kitchen".into(), lead_ms: 250 },
+            label: "Kitchen".into(),
+            tag: None,
+            failure: None,
+            airplay_sender: Some(spaghetti_common::ipc_protocol::AirPlaySender {
+                name: Some("Phone".into()), model: Some("iPhone".into()), volume_db: -144.0,
+            }),
+            status: flowing(None),
+            local_description: None,
+        };
+        let json = serde_json::to_value(SourceJson::from(&source)).unwrap();
+        assert_eq!(json["kind"], "airplay");
+        assert_eq!(json["lead_ms"], 250);
+        assert_eq!(json["sender"]["name"], "Phone");
+        assert_eq!(json["sender"]["model"], "iPhone");
+        assert_eq!(json["sender"]["volume_db"], -144.0);
     }
 
     #[test]

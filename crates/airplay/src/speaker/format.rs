@@ -33,6 +33,19 @@ impl AudioFormat {
         Some(format)
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn aac_lc(sample_rate: u32) -> Self {
+        Self::new(
+            match sample_rate {
+                44100 => 1 << 22,
+                48000 => 1 << 23,
+                _ => panic!("unsupported AAC rate"),
+            },
+            None,
+        )
+        .unwrap()
+    }
+
     pub(super) fn new(code: u64, spf: Option<u64>) -> Option<Self> {
         if !code.is_power_of_two() || code & BUFFERED_FORMATS == 0 {
             return None;

@@ -57,9 +57,9 @@ impl Control {
 
 pub(super) struct Sockets {
     sockets: [UdpSocket; 4],
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub event_port: u16,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub general_port: u16,
 }
 
@@ -103,9 +103,9 @@ impl Sockets {
             };
             return Ok(Self {
                 sockets: [event4, general4, event6, general6],
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 event_port,
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 general_port,
             });
         }

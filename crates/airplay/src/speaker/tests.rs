@@ -2,75 +2,28 @@ use std::io::{Cursor, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::time::Instant;
 
+use super::loopback::{clock, local};
 use super::*;
 use crate::airplay2::{binary, dictionary};
-use crate::browse::{Event, InstanceKey, Kind};
 use crate::hap::{self, Counted};
 use crate::packet::{self, BUFFERED_SEQUENCES};
 use crate::pairing;
-use crate::ptp::{Config, Endpoint};
+use crate::ptp::Endpoint;
 use crate::rtsp::{Connection, PLIST, Request, Response};
 use crate::stream::Settings;
 use crate::tlv8::{self, Tlv};
 use crate::{Browser, FRAMES_PER_PACKET, Protocol, Render, Stream};
 use plist::Value;
 
-fn local(port: u16) -> SocketAddr {
-    SocketAddr::from((Ipv4Addr::LOCALHOST, port))
-}
-
-fn clock(priority1: u8) -> Arc<Ptp> {
-    Ptp::bind(Config {
-        event_port: 0,
-        general_port: 0,
-        priority1,
-    })
-    .unwrap()
-}
-
 fn speaker(
     clock: Arc<Ptp>,
     endpoint: Endpoint,
 ) -> (Speaker, Browser, mpsc::Receiver<SpeakerEvent>) {
-    let info = Advertisement::new("Loopback").unwrap();
-    let browser = Browser::offline();
-    let key = InstanceKey {
-        kind: Kind::AirPlay,
-        name: info.name.clone(),
-        interface: 1,
-    };
     let (send, events) = mpsc::channel();
-    let txt = info.airplay.clone();
-    let mut server = Server {
-        info,
-        clock,
-        endpoint: Some(endpoint),
-        volume: -15.0,
-        emit: Box::new(move |e| {
-            let _ = send.send(e);
-        }),
-        session: None,
-    };
-    let listener = audio::listen(local(0)).unwrap();
-    let speaker = Speaker::spawn(listener.local_addr().unwrap().port(), move |stop| {
-        serve(&mut server, &[listener], stop).unwrap();
-        server.end();
-    })
-    .unwrap();
-    browser.shared().apply([
-        Event::Resolved {
-            key: key.clone(),
-            host: "localhost".into(),
-            port: speaker.port(),
-            txt,
-        },
-        Event::AddressAdded {
-            key,
-            address: local(0).ip(),
-            scope: 0,
-        },
-    ]);
-    (speaker, browser, events)
+    let (speaker, browse) = loopback::listen(clock, endpoint, move |event| {
+        let _ = send.send(event);
+    });
+    (speaker, browse(), events)
 }
 
 const TIMEOUT: Duration = Duration::from_secs(12);

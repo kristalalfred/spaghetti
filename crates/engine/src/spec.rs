@@ -17,6 +17,7 @@ pub enum SourceSpec {
         device_uid: Option<String>,
         mode: TapMode,
     },
+    AirPlay { name: String, lead_ms: u32 },
     /// Claude: AAC in MPEG-TS received over SRT, decoded to 48 kHz stereo.
     Srt(SrtSocket),
     /// Claude: Opus received from one WebRTC peer, decoded to 48 kHz stereo.
@@ -62,6 +63,7 @@ pub(crate) enum Tapped {
     },
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl Tapped {
     /// Claude: the processes it names: those it captures, or those it leaves
     /// out.
@@ -81,6 +83,7 @@ impl Tapped {
         }
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn device_uid(&self) -> Option<&str> {
         match self {
             Self::Processes(_) => None,
@@ -139,9 +142,8 @@ pub struct SourceInfo {
     pub source_id: u32,
     pub spec: SourceSpec,
     pub tag: Option<String>,
-    /// Claude: the tapped app's name, the SRT endpoint, the WebRTC link, or
-    /// the program input's name.
     pub label: String,
+    pub airplay_sender: Option<wire::AirPlaySender>,
     pub status: FlowStatus,
     /// Claude: why the source stopped, or why it could not start the last time
     /// a route needed it.
@@ -180,6 +182,7 @@ impl From<wire::SourceSpec> for SourceSpec {
                 device_uid,
                 mode,
             },
+            wire::SourceSpec::AirPlay { name, lead_ms } => Self::AirPlay { name, lead_ms },
             wire::SourceSpec::Srt(socket) => Self::Srt(socket),
             wire::SourceSpec::WebRtc(peer) => Self::WebRtc(peer),
         }
@@ -241,6 +244,7 @@ impl TryFrom<SourceSpec> for wire::SourceSpec {
                 device_uid,
                 mode,
             }),
+            SourceSpec::AirPlay { name, lead_ms } => Ok(Self::AirPlay { name, lead_ms }),
             SourceSpec::Srt(socket) => Ok(Self::Srt(socket)),
             SourceSpec::WebRtc(peer) => Ok(Self::WebRtc(peer)),
             SourceSpec::Program { input } => Err(InProcess(format!("program input '{input}'"))),
@@ -292,6 +296,8 @@ impl TryFrom<SourceInfo> for wire::SourceInfo {
             spec: info.spec.try_into()?,
             tag: info.tag,
             label: info.label,
+            airplay_sender: info.airplay_sender,
+            failure: info.failure,
             status: info.status,
             local_description: info.local_description,
         })
@@ -353,6 +359,7 @@ mod tests {
                 device_uid: None,
                 mode: TapMode::Mirror,
             },
+            wire::SourceSpec::AirPlay { name: "Kitchen".into(), lead_ms: 250 },
             wire::SourceSpec::Srt(srt()),
             wire::SourceSpec::WebRtc(peer.clone()),
         ];

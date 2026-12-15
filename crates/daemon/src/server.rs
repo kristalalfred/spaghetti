@@ -198,6 +198,12 @@ async fn dispatch(request: Request, shared: &Shared) -> Response {
                 Err(message) => Response::Error { message },
             }
         }
+        Request::SetAirPlayLead { source_id, lead_ms } => {
+            match lock_state(state).router.set_airplay_lead(source_id, lead_ms) {
+                Ok(()) => Response::Ok,
+                Err(message) => Response::Error { message },
+            }
+        }
         Request::ListSources => {
             let st = lock_state(state);
             Response::Sources(

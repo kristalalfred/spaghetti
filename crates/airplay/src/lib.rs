@@ -28,6 +28,8 @@ use std::time::{Duration, Instant};
 
 pub use browse::Browser;
 pub use receiver::{Protocol, Receiver, ReceiverId};
+#[cfg(feature = "test-support")]
+pub use speaker::loopback::Loopback;
 pub use speaker::{
     AudioFormat, DecoderConfig, Flush, FramePosition, Presentation, SenderInfo, Speaker,
     SpeakerEvent,

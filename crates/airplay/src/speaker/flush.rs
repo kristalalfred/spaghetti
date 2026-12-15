@@ -16,6 +16,14 @@ pub struct Flush {
 }
 
 impl Flush {
+    pub fn contains(&self, position: FramePosition, buffered: bool) -> bool {
+        self.from
+            .is_none_or(|p| reached(position.sequence, p, buffered))
+            && !self
+                .until
+                .is_some_and(|p| reached(position.sequence, p, buffered))
+    }
+
     pub(super) fn buffered(d: &Dictionary) -> Option<Self> {
         let point = |seq, ts| {
             Some(FramePosition {
@@ -53,6 +61,15 @@ impl Flush {
     }
 }
 
+fn reached(sequence: u32, point: FramePosition, buffered: bool) -> bool {
+    let modulus = if buffered {
+        BUFFERED_SEQUENCES
+    } else {
+        1 << 16
+    };
+    sequence.wrapping_sub(point.sequence) % modulus < modulus / 2
+}
+
 #[derive(Default)]
 pub(super) struct Flushes(Vec<Flush>);
 
@@ -71,12 +88,7 @@ impl Flushes {
     }
 
     pub fn discard(&mut self, seq: u32, buffered: bool) -> bool {
-        let modulus = if buffered {
-            BUFFERED_SEQUENCES
-        } else {
-            1 << 16
-        };
-        let reached = |p: FramePosition| seq.wrapping_sub(p.sequence) % modulus < modulus / 2;
+        let reached = |p| reached(seq, p, buffered);
         let mut discard = false;
         self.0.retain(|flush| {
             if flush.until.is_some_and(reached) {

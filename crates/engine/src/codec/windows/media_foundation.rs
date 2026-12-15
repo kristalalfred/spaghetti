@@ -1,14 +1,12 @@
-//! Claude: AAC-LC through Media Foundation's AAC encoder and decoder
-//! transforms, which ship with Windows. The encoder takes 16-bit PCM at
-//! 44.1 or 48 kHz and writes raw access units; the decoder takes raw access
-//! units described by their AudioSpecificConfig and writes f32.
+//! Codex: Media Foundation decodes AAC to f32 and ALAC to integer PCM.
+//! The AAC encoder takes 16-bit PCM at 44.1 or 48 kHz and writes raw access units.
 
 use std::cell::Cell;
 use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
 
 use windows::Win32::Media::MediaFoundation::{
-    IMFMediaType, IMFSample, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    CMSALACDecMFT, MFAudioFormat_ALAC, IMFMediaType, IMFSample, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
     MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
     MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_USER_DATA, MF_VERSION,
@@ -58,7 +56,7 @@ fn failed(what: &str) -> impl Fn(windows::core::Error) -> String + '_ {
 }
 
 fn audio_type(subtype: &GUID, format: StreamFormat, bits: u32) -> Result<IMFMediaType, String> {
-    let set = failed("describe the AAC stream");
+    let set = failed("describe the audio stream");
     unsafe {
         let media = MFCreateMediaType().map_err(&set)?;
         media
@@ -104,6 +102,7 @@ struct Transform {
     allocate: Option<u32>,
     rate: u32,
     fed_frames: u64,
+    output_bits: u32,
 }
 
 // Claude: Media Foundation's transforms are free-threaded, and a codec is
@@ -118,9 +117,10 @@ impl Transform {
         start()?;
         let transform: IMFTransform =
             unsafe { CoCreateInstance(class, None, CLSCTX_INPROC_SERVER) }
-                .map_err(failed("create the AAC transform"))?;
-        let set = failed("configure the AAC transform");
+                .map_err(failed("create the audio transform"))?;
+        let set = failed("configure the audio transform");
         unsafe {
+            let mut output_bits = 0;
             match output {
                 Output::Exactly(output) => {
                     transform
@@ -133,14 +133,15 @@ impl Transform {
                 Output::Offered(subtype) => {
                     transform
                         .SetInputType(0, input, 0)
-                        .map_err(failed("set the AAC decoder's input"))?;
+                        .map_err(failed("set the audio decoder's input"))?;
                     let offered = (0..)
                         .map_while(|i| transform.GetOutputAvailableType(0, i).ok())
                         .find(|offered| offered.GetGUID(&MF_MT_SUBTYPE).is_ok_and(|g| g == subtype))
-                        .ok_or("the AAC decoder offers no f32 output")?;
+                        .ok_or("the audio decoder offers no compatible output")?;
+                    output_bits = offered.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE).map_err(&set)?;
                     transform
                         .SetOutputType(0, &offered, 0)
-                        .map_err(failed("set the AAC decoder's output"))?;
+                        .map_err(failed("set the audio decoder's output"))?;
                 }
             }
             let info: MFT_OUTPUT_STREAM_INFO = transform.GetOutputStreamInfo(0).map_err(&set)?;
@@ -156,6 +157,7 @@ impl Transform {
                 allocate: (!provides).then_some(info.cbSize.max(8192)),
                 rate,
                 fed_frames: 0,
+                output_bits,
             })
         }
     }
@@ -172,7 +174,7 @@ impl Transform {
         frames: u64,
         mut each: impl FnMut(&[u8]),
     ) -> Result<(), String> {
-        let fail = failed("run the AAC transform");
+        let fail = failed("run the audio transform");
         unsafe {
             let buffer = MFCreateMemoryBuffer(bytes.len().max(1) as u32).map_err(&fail)?;
             let mut data = std::ptr::null_mut();
@@ -249,7 +251,7 @@ impl AacEncoder {
     pub fn new(format: StreamFormat, bitrate: u32) -> Result<Self, String> {
         let input = audio_type(&MFAudioFormat_PCM, format, 16)?;
         let output = audio_type(&MFAudioFormat_AAC, format, 16)?;
-        let set = failed("describe the AAC stream");
+        let set = failed("describe the audio stream");
         unsafe {
             output
                 .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, byte_rate(bitrate))
@@ -283,23 +285,31 @@ impl AacEncoder {
     }
 }
 
-pub struct AacDecoder {
+pub struct AudioDecoder {
     transform: Transform,
+    frames: u64,
+    pcm: bool,
 }
 
-impl AacDecoder {
+impl AudioDecoder {
     pub fn new(format: StreamFormat) -> Result<Self, String> {
+        Self::aac(format, UNIT_FRAMES as u32, audio_specific_config(format)?)
+    }
+
+    pub fn aac(format: StreamFormat, frames: u32, config: [u8; 2]) -> Result<Self, String> {
         let input = audio_type(&MFAudioFormat_AAC, format, 16)?;
         // Claude: HEAACWAVEINFO after its WAVEFORMATEX: raw payload, no
         // profile indicated, then the AudioSpecificConfig.
         let mut user_data = vec![0, 0, 0xfe, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        user_data.extend_from_slice(&audio_specific_config(format)?);
-        let set = failed("describe the AAC stream");
+        user_data.extend_from_slice(&config);
+        let set = failed("describe the audio stream");
         unsafe {
             input.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0).map_err(&set)?;
             input.SetBlob(&MF_MT_USER_DATA, &user_data).map_err(&set)?;
         }
         Ok(Self {
+            frames: u64::from(frames),
+            pcm: false,
             transform: Transform::new(
                 &CLSID_MS_AAC_DEC_MFT,
                 &input,
@@ -309,9 +319,30 @@ impl AacDecoder {
         })
     }
 
-    /// Claude: appends the interleaved f32 one access unit decodes to.
+    pub fn alac(format: StreamFormat, frames: u32, cookie: [u8; 24]) -> Result<Self, String> {
+        let input = audio_type(&MFAudioFormat_ALAC, format, u32::from(cookie[5]))?;
+        unsafe { input.SetBlob(&MF_MT_USER_DATA, &cookie) }
+            .map_err(failed("set ALAC cookie"))?;
+        let transform = Transform::new(
+            &CMSALACDecMFT, &input, Output::Offered(MFAudioFormat_PCM), format.sample_rate,
+        )?;
+        if !matches!(transform.output_bits, 16 | 24 | 32) {
+            return Err(format!("unsupported {}-bit ALAC output", transform.output_bits));
+        }
+        Ok(Self { transform, frames: u64::from(frames), pcm: true })
+    }
+
     pub fn decode(&mut self, unit: &[u8], out: &mut Vec<f32>) -> Result<(), String> {
-        self.transform.process(unit, UNIT_FRAMES, |bytes| {
+        let width = self.transform.output_bits as usize / 8;
+        self.transform.process(unit, self.frames, |bytes| {
+            if self.pcm {
+                out.extend(bytes.chunks_exact(width).map(|sample| {
+                    let mut word = [0; 4];
+                    word[4 - width..].copy_from_slice(sample);
+                    i32::from_le_bytes(word) as f32 / 2147483648.0
+                }));
+                return;
+            }
             out.extend(
                 bytes
                     .as_chunks::<4>()

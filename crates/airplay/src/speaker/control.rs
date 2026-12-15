@@ -245,7 +245,7 @@ impl Client {
 pub(super) struct Server {
     pub info: Advertisement,
     pub clock: Arc<Ptp>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub endpoint: Option<Endpoint>,
     pub volume: f64,
     pub emit: Box<dyn FnMut(SpeakerEvent) + Send>,
@@ -335,7 +335,7 @@ impl Server {
         let event_port = listen(client.local).map_err(|_| 500u16)?;
         let port = event_port.local_addr().map_err(|_| 500u16)?.port();
         let endpoint = Endpoint::standard(client.remote);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let endpoint = self.endpoint.unwrap_or(endpoint);
         let peer = self.clock.add_source(client.local, endpoint);
         let address = client.local.ip().to_string();
